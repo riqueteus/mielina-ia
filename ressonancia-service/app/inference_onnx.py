@@ -9,6 +9,23 @@ from skimage.transform import resize
 
 SIZE = 224
 
+# Sessão ONNX em cache: criada uma única vez (carregar o modelo a cada request
+# picoava ~550 MB e derrubava o container no plano free do Render de 512 MB).
+_SESSAO = None
+
+def obter_sessao(onnx_path):
+    global _SESSAO
+    if _SESSAO is None:
+        so = ort.SessionOptions()
+        # Opções de economia de memória: sem arena e sem memory pattern, o
+        # footprint do ONNX Runtime cai de ~550 MB para ~330 MB no pico.
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        so.intra_op_num_threads = 2
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        _SESSAO = ort.InferenceSession(onnx_path, sess_options=so, providers=['CPUExecutionProvider'])
+    return _SESSAO
+
 def zscore(vol, brain):
     vals = vol[brain]                                   # aproximação: FLAIR > 0
     if vals.size == 0:
@@ -29,8 +46,8 @@ def remove_small(mask, min_px):
 def to_224(slice2d):
     return resize(slice2d, (SIZE, SIZE), order=1, preserve_range=True, anti_aliasing=True).astype(np.float32)
 
-def segment_volume(onnx_path, cfg, flair, t1=None, t2=None, brain=None, batch_size=16):
-    sess = ort.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+def segment_volume(onnx_path, cfg, flair, t1=None, t2=None, brain=None, batch_size=2):
+    sess = obter_sessao(onnx_path)
     brain = (flair > 0) if brain is None else (brain > 0)
     f = zscore(flair, brain)
     multimodal = cfg['experiment'] == 'multimodal'
