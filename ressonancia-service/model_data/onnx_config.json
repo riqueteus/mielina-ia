@@ -1,0 +1,37 @@
+{
+  "model_file": "mielina_unet_resnet50_flair.onnx",
+  "experiment": "flair",
+  "channels": [
+    "flair",
+    "flair",
+    "flair"
+  ],
+  "input": {
+    "name": "input",
+    "shape": [
+      "N",
+      3,
+      224,
+      224
+    ],
+    "dtype": "float32",
+    "normalization": "z-score por volume/modalidade usando FLAIR > 0 como aproximação de máscara cerebral",
+    "resize": "224x224, bilinear, fatias axiais (3o eixo do NIfTI)"
+  },
+  "output": {
+    "name": "probability",
+    "shape": [
+      "N",
+      1,
+      224,
+      224
+    ],
+    "meaning": "probabilidade de lesão (sigmoid)"
+  },
+  "threshold": 0.35,
+  "min_component_pixels": 9,
+  "imagenet_weights": "V1",
+  "validation_dsc": 0.7422547479741509,
+  "article_reference": "Diagnostics 2026, 16, 2494",
+  "disclaimer": "Ferramenta de pesquisa/estudo. Não é dispositivo médico nem substitui laudo."
+}
