@@ -4,3 +4,4 @@ __pycache__/
 .vscode/
 docs/
 *.onnx
+!ressonancia-service/model_data/mielina_int8_static.onnx

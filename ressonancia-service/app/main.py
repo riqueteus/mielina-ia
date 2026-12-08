@@ -5,6 +5,7 @@ import uuid
 import json
 import base64
 import tempfile
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -40,7 +41,10 @@ app.add_middleware(
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-MODEL_PATH = BASE_DIR / "model_data" / "mielina_unet_resnet50_flair.onnx"
+# Modelo quantizado int8 (quantização estática QDQ): ~42 MB de pesos em vez dos
+# ~167 MB do fp32. Carrega mais rápido e ocupa menos RAM — importante no plano
+# free do Render (512 MB). Sobrescrevível por MODEL_PATH (usado em testes locais).
+MODEL_PATH = Path(os.getenv("MODEL_PATH") or (BASE_DIR / "model_data" / "mielina_int8_static.onnx"))
 CONFIG_PATH = BASE_DIR / "model_data" / "onnx_config.json"
 MODEL_URL = os.getenv("MODEL_URL")
 TMP_DIR = Path(tempfile.gettempdir()) / "processing"
@@ -194,8 +198,60 @@ def segment_exam(request: SegmentationRequest, background_tasks: BackgroundTasks
     background_tasks.add_task(process_and_upload_async, request)
     return {"message": "Requisição aceita. O exame está sendo processado de forma assíncrona pelo modelo de IA.", "exam_id": request.exam_id}
 
-@app.post("/api/segment/local")
-def segment_local_file(file: UploadFile = File(...)):
+# ---- Jobs assíncronos de /api/segment/local ---------------------------------
+# Segmentar um volume inteiro leva dezenas de segundos e, no Render free, o
+# proxy derruba a conexão antes disso (502/504). Por isso o POST apenas enfileira
+# o trabalho e devolve um job_id; o cliente busca o resultado por polling no GET.
+_JOBS: dict = {}
+# Uma segmentação por vez: o pico de RAM do ONNX Runtime (~330 MB) somado ao
+# volume em memória não cabe nos 512 MB do plano free com dois jobs em paralelo.
+_JOB_LOCK = threading.Lock()
+_MAX_JOBS = 50  # limite simples para não crescer indefinidamente em memória
+
+
+def _registrar_job(job_id: str, dados: dict):
+    if len(_JOBS) >= _MAX_JOBS:                 # descarta o job mais antigo
+        _JOBS.pop(next(iter(_JOBS)), None)
+    _JOBS[job_id] = dados
+
+
+def _processar_local(job_id: str, local_file: Path, local_mask: Path, nome_arquivo: str):
+    with _JOB_LOCK:                             # trava anti-concorrência (evita OOM)
+        try:
+            nii = nib.as_closest_canonical(nib.load(str(local_file)))
+            flair_data = nii.get_fdata(dtype=np.float32)
+
+            mask_data = segment_volume(str(MODEL_PATH), onnx_config, flair_data)
+            lesion_voxels = int(mask_data.sum())
+            _, num_lesions = ndi.label(mask_data > 0)
+            voxel_volume_mm3 = float(abs(np.linalg.det(nii.affine[:3, :3])))
+
+            # Máscara salva em .nii.gz e convertida para base64 (o NiiVue usa para o overlay)
+            nib.save(nib.Nifti1Image(mask_data, nii.affine), str(local_mask))
+            mask_b64 = base64.b64encode(local_mask.read_bytes()).decode("ascii")
+
+            _JOBS[job_id] = {
+                "status": "concluido",
+                "resultado": {
+                    "filename": nome_arquivo,
+                    "status": "concluido",
+                    "lesion_count": int(num_lesions),
+                    "lesion_volume_ml": float(lesion_voxels * voxel_volume_mm3 / 1000.0),
+                    "mask_nifti_gz_base64": mask_b64,
+                    "message": "Processado localmente. Use 'mask_nifti_gz_base64' para sobrepor no NiiVue."
+                },
+            }
+        except Exception as e:
+            _JOBS[job_id] = {"status": "erro", "erro": f"Erro interno no processador ONNX: {str(e)}"}
+        finally:
+            if local_file.exists():
+                local_file.unlink()
+            if local_mask.exists():
+                local_mask.unlink()
+
+
+@app.post("/api/segment/local", status_code=202)
+def segment_local_file(file: UploadFile = File(...), background_tasks: BackgroundTasks = BackgroundTasks()):
     if not file.filename.endswith(('.nii', '.nii.gz')):
         raise HTTPException(status_code=400, detail="Por favor, envie um arquivo de imagem em formato NIfTI (.nii ou .nii.gz).")
 
@@ -206,31 +262,17 @@ def segment_local_file(file: UploadFile = File(...)):
     try:
         with open(local_file, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-
-        nii = nib.as_closest_canonical(nib.load(str(local_file)))
-        flair_data = nii.get_fdata(dtype=np.float32)
-
-        mask_data = segment_volume(str(MODEL_PATH), onnx_config, flair_data)
-        lesion_voxels = int(mask_data.sum())
-        _, num_lesions = ndi.label(mask_data > 0)
-        voxel_volume_mm3 = float(abs(np.linalg.det(nii.affine[:3, :3])))
-
-        # Máscara salva em .nii.gz e convertida para base64 (o NiiVue usa para o overlay)
-        nib.save(nib.Nifti1Image(mask_data, nii.affine), str(local_mask))
-        mask_b64 = base64.b64encode(local_mask.read_bytes()).decode("ascii")
-
-        return {
-            "filename": file.filename,
-            "status": "concluido",
-            "lesion_count": int(num_lesions),
-            "lesion_volume_ml": float(lesion_voxels * voxel_volume_mm3 / 1000.0),
-            "mask_nifti_gz_base64": mask_b64,
-            "message": "Processado localmente. Use 'mask_nifti_gz_base64' para sobrepor no NiiVue."
-        }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro interno no processador ONNX: {str(e)}")
-    finally:
-        if local_file.exists():
-            local_file.unlink()
-        if local_mask.exists():
-            local_mask.unlink()
+        raise HTTPException(status_code=500, detail=f"Falha ao salvar o arquivo enviado: {str(e)}")
+
+    _registrar_job(job_id, {"status": "processando"})
+    background_tasks.add_task(_processar_local, job_id, local_file, local_mask, file.filename)
+    return {"job_id": job_id, "status": "processando", "status_url": f"/api/segment/local/{job_id}"}
+
+
+@app.get("/api/segment/local/{job_id}")
+def segment_local_status(job_id: str):
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job não encontrado (ou já expirado).")
+    return {"job_id": job_id, **job}

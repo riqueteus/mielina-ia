@@ -14,8 +14,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY ./app ./app
 COPY ./model_data ./model_data
 
-RUN mkdir -p /tmp/processing
+# Porta padrão 7860 (exigida pelo Hugging Face Spaces). No Render a variável
+# PORT é injetada e sobrescreve esse valor automaticamente.
+# O container pode rodar como usuário sem privilégios (uid 1000 no HF Spaces),
+# então garantimos escrita em /app (onde o modelo é baixado no startup) e em
+# /tmp/processing (arquivos temporários das segmentações).
+RUN mkdir -p /tmp/processing && chmod -R 777 /app /tmp/processing
 
-EXPOSE 8000
+EXPOSE 7860
 
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]
