@@ -1,58 +1,75 @@
 import time
-from typing import Optional
 
-from huggingface_hub import InferenceClient
-from huggingface_hub.errors import HfHubHTTPError
+import requests
 
-from app.core.config import EMBEDDING_MODEL_NAME, HF_TOKEN
+from app.core.config import EMBEDDING_MODEL_NAME, GEMINI_API_KEY
 from app.core.debug_memoria import log_memoria
 
-CLIENTE: Optional[InferenceClient] = None
+# Mantém a MESMA dimensão dos vetores já salvos no Supabase (384). Assim a coluna
+# "embedding" continua válida e não é preciso migração — só reindexar os chunks.
+DIMENSAO_EMBEDDING = 384
 
+# batchEmbedContents aceita no máximo 100 textos por requisição.
+TAMANHO_LOTE_API = 100
 
-def get_cliente() -> InferenceClient:
-    global CLIENTE
+_MAX_TENTATIVAS = 3
 
-    if CLIENTE is None:
-        log_memoria("antes de inicializar cliente HF")
-        CLIENTE = InferenceClient(token=HF_TOKEN)
-        log_memoria("depois de inicializar cliente HF")
-
-    return CLIENTE
+_URL_GEMINI = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{EMBEDDING_MODEL_NAME}:batchEmbedContents"
+)
 
 
 def gerar_embeddings(textos: list[str]) -> list[list[float]]:
     """
-    Recebe uma lista de textos (os chunks) e devolve uma lista de
-    embeddings — um vetor de 384 números para cada texto, na mesma ordem.
-    Usa a Hugging Face Inference API via feature_extraction.
+    Recebe uma lista de textos (os chunks ou a pergunta) e devolve uma lista de
+    embeddings — um vetor de 384 números para cada texto, na mesma ordem. Usa a
+    API de embeddings do Google Gemini (nível gratuito), sem modelo local em RAM.
     """
-    cliente = get_cliente()
+    if not textos:
+        return []
 
-    max_tentativas = 3
+    log_memoria("antes de chamar a API de embeddings")
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+
+    embeddings: list[list[float]] = []
+    for inicio in range(0, len(textos), TAMANHO_LOTE_API):
+        lote = textos[inicio:inicio + TAMANHO_LOTE_API]
+        embeddings.extend(_embeddings_do_lote(lote, headers))
+
+    return embeddings
+
+
+def _embeddings_do_lote(textos: list[str], headers: dict[str, str]) -> list[list[float]]:
+    payload = {
+        "requests": [
+            {
+                "model": f"models/{EMBEDDING_MODEL_NAME}",
+                "content": {"parts": [{"text": texto}]},
+                "outputDimensionality": DIMENSAO_EMBEDDING,
+            }
+            for texto in textos
+        ]
+    }
+
     tentativa = 0
     while True:
         tentativa += 1
-        try:
-            vetores = cliente.feature_extraction(
-                text=textos,
-                model=EMBEDDING_MODEL_NAME,
+        resposta = requests.post(_URL_GEMINI, json=payload, headers=headers, timeout=60)
+
+        # 429 = limite de requisições; 503 = serviço indisponível no momento.
+        if resposta.status_code in {429, 503} and tentativa < _MAX_TENTATIVAS:
+            delay = 2 ** tentativa
+            print(
+                f"[EMBEDDING] Erro {resposta.status_code} (tentativa "
+                f"{tentativa}/{_MAX_TENTATIVAS}). Aguardando {delay}s..."
             )
-            return vetores.tolist()
+            time.sleep(delay)
+            continue
 
-        except HfHubHTTPError as e:
-            status = getattr(e, "response", None)
-            status_code = getattr(status, "status_code", None) if status else None
-
-            # 503 = modelo acordando; 429 = limite de requisições
-            if status_code in {503, 429} and tentativa < max_tentativas:
-                delay = 2 ** tentativa
-                print(
-                    f"[EMBEDDING] Erro {status_code} na HF (tentativa {tentativa}/{max_tentativas}). "
-                    f"Aguardando {delay}s antes de tentar de novo..."
-                )
-                time.sleep(delay)
-                continue
-
-            # Outros erros HTTP ou excedeu tentativas: propaga o erro
-            raise
+        resposta.raise_for_status()
+        return [item["values"] for item in resposta.json()["embeddings"]]

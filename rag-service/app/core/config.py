@@ -33,7 +33,7 @@ SUPABASE_SERVICE_ROLE_KEY = _obrigatorio(
     os.getenv("SUPABASE_SERVICE_ROLE_KEY"),
 )
 GROQ_API_KEY = _obrigatorio("GROQ_API_KEY", os.getenv("GROQ_API_KEY"))
-HF_TOKEN = _obrigatorio("HF_TOKEN", os.getenv("HF_TOKEN"))
+GEMINI_API_KEY = _obrigatorio("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY"))
 
 EMBEDDING_MODEL_NAME = _obrigatorio(
     "EMBEDDING_MODEL_NAME",
