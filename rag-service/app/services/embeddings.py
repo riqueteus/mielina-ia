@@ -9,10 +9,13 @@ from app.core.debug_memoria import log_memoria
 # "embedding" continua válida e não é preciso migração — só reindexar os chunks.
 DIMENSAO_EMBEDDING = 384
 
-# batchEmbedContents aceita no máximo 100 textos por requisição.
-TAMANHO_LOTE_API = 100
+# Nível gratuito do gemini-embedding-001: ~30k tokens por minuto e 100 pedidos
+# por minuto. Um lote de 100 textos estourava a cota de uma vez (erro 429).
+# Usamos lotes pequenos + pausa entre eles para respeitar o limite gratuito.
+TAMANHO_LOTE_API = 20
+PAUSA_ENTRE_LOTES = 15  # segundos de espera entre um lote e o próximo
 
-_MAX_TENTATIVAS = 3
+_MAX_TENTATIVAS = 6
 
 _URL_GEMINI = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -36,10 +39,18 @@ def gerar_embeddings(textos: list[str]) -> list[list[float]]:
         "x-goog-api-key": GEMINI_API_KEY,
     }
 
+    lotes = [
+        textos[inicio:inicio + TAMANHO_LOTE_API]
+        for inicio in range(0, len(textos), TAMANHO_LOTE_API)
+    ]
+
     embeddings: list[list[float]] = []
-    for inicio in range(0, len(textos), TAMANHO_LOTE_API):
-        lote = textos[inicio:inicio + TAMANHO_LOTE_API]
+    for indice, lote in enumerate(lotes):
         embeddings.extend(_embeddings_do_lote(lote, headers))
+
+        # Pausa entre lotes para não estourar o limite do minuto (exceto no último).
+        if indice < len(lotes) - 1:
+            time.sleep(PAUSA_ENTRE_LOTES)
 
     return embeddings
 
@@ -63,10 +74,11 @@ def _embeddings_do_lote(textos: list[str], headers: dict[str, str]) -> list[list
 
         # 429 = limite de requisições; 503 = serviço indisponível no momento.
         if resposta.status_code in {429, 503} and tentativa < _MAX_TENTATIVAS:
-            delay = 2 ** tentativa
+            espera_servidor = resposta.headers.get("Retry-After")
+            delay = float(espera_servidor) if espera_servidor else min(2 ** tentativa, 60)
             print(
                 f"[EMBEDDING] Erro {resposta.status_code} (tentativa "
-                f"{tentativa}/{_MAX_TENTATIVAS}). Aguardando {delay}s..."
+                f"{tentativa}/{_MAX_TENTATIVAS}). Aguardando {delay:.0f}s..."
             )
             time.sleep(delay)
             continue
